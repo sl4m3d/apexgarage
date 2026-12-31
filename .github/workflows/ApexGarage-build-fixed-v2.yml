@@ -1,0 +1,90 @@
+name: Build ApexGarage from uploaded ZIP
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'bundles/**'
+      - '.github/workflows/ApexGarage-build-from-uploaded-zip.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract project and source bundle
+        shell: pwsh
+        run: |
+          @'
+          import pathlib, zipfile, stat, os
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "apex-source"
+          root.mkdir()
+          def extract(archive, dest):
+              dest.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if len(entries) > 20000 or sum(i.file_size for i in entries) > 2 * 1024**3:
+                      raise ValueError("ZIP exceeds limits")
+                  for i in entries:
+                      name = i.filename.replace("\\", "/")
+                      parts = pathlib.PurePosixPath(name).parts
+                      if not parts or name.startswith("/") or any(p in ("..", ".") or ":" in p for p in parts) or stat.S_ISLNK(i.external_attr >> 16):
+                          raise ValueError("Unsafe ZIP entry: " + name)
+                      target = dest.joinpath(*parts)
+                      if not target.resolve().is_relative_to(dest.resolve()):
+                          raise ValueError("Unsafe ZIP path")
+                  z.extractall(dest)
+          outer = pathlib.Path("bundles/ApexGarage-GT-Sport-Windows-Source-v0.3.0.zip")
+          if not outer.is_file():
+              raise FileNotFoundError(str(outer))
+          extract(outer, root / "outer")
+          # The outer archive contains the actual, checksummed source bundle.
+          outer_root = root / "outer"
+          manifests = list(outer_root.rglob("SOURCE-MANIFEST.sha256"))
+          if not manifests:
+              bundles = list(outer_root.rglob("ApexGarage-GT-Sport-Source.zip"))
+              if len(bundles) != 1:
+                  raise RuntimeError(f"Expected one inner source ZIP, found {len(bundles)}")
+              inner_root = root / "source"
+              extract(bundles[0], inner_root)
+              manifests = list(inner_root.rglob("SOURCE-MANIFEST.sha256"))
+          if len(manifests) != 1:
+              raise RuntimeError(f"Expected one source manifest, found {len(manifests)}")
+          source = manifests[0].parent
+          if not (source / "requirements.txt").is_file() or not (source / "src/apexgarage/__main__.py").is_file():
+              raise RuntimeError("Project source missing beside manifest")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write("APEX_SOURCE_ROOT=" + str(source) + "\n")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+      - name: Verify source and install
+        shell: pwsh
+        run: |
+          python "$env:APEX_SOURCE_ROOT/tools/verify_source_manifest.py" "$env:APEX_SOURCE_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'Manifest verification failed' }
+          python -m pip install -r "$env:APEX_SOURCE_ROOT/requirements.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+      - name: Test
+        shell: pwsh
+        run: |
+          Set-Location $env:APEX_SOURCE_ROOT
+          $env:PYTHONPATH = "$env:APEX_SOURCE_ROOT/src"
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          Set-Location $env:APEX_SOURCE_ROOT
+          $env:PYTHONPATH = "$env:APEX_SOURCE_ROOT/src"
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ApexGarage --paths "$env:APEX_SOURCE_ROOT/src" --add-data "$env:APEX_SOURCE_ROOT/data;data" --add-data "$env:APEX_SOURCE_ROOT/assets;assets" --icon "$env:APEX_SOURCE_ROOT/assets/apexgarage.ico" --collect-all PySide6 --collect-all shiboken6 --collect-all keyring --hidden-import keyring.backends.Windows tools/launcher.py
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          if (!(Test-Path dist/ApexGarage.exe)) { throw 'Executable missing' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexGarage-Windows
+          path: ${{ env.APEX_SOURCE_ROOT }}/dist/ApexGarage.exe
+          if-no-files-found: error
