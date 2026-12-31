@@ -1,0 +1,128 @@
+name: Build Windows app from uploaded source ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_zip_path:
+        description: Repository path of the source ZIP committed under bundles/
+        required: true
+        default: bundles/ApexGarage-GT-Sport-Source.zip
+        type: string
+  push:
+    paths:
+      - 'bundles/**/*.zip'
+      - '.github/workflows/build-from-uploaded-zip.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apexgarage-zip-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unpack-test-build:
+    name: Unpack uploaded ZIP, verify, test and build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_ZIP_PATH: ${{ inputs.source_zip_path || 'bundles/ApexGarage-GT-Sport-Source.zip' }}
+    steps:
+      - name: Check out repository (contains the uploaded ZIP and safe extractor)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Validate uploaded ZIP path
+        shell: pwsh
+        run: |
+          $relative = $env:SOURCE_ZIP_PATH.Replace('\', '/')
+          if (!$relative.StartsWith('bundles/')) { throw 'The source ZIP must be stored below bundles/.' }
+          if ($relative.Contains('..') -or $relative.StartsWith('/')) { throw 'Unsafe source ZIP path.' }
+          $candidate = Join-Path $env:GITHUB_WORKSPACE $relative
+          if (!(Test-Path -LiteralPath $candidate -PathType Leaf)) { throw "Source ZIP not found: $relative. Commit it under bundles/ first." }
+          if ([System.IO.Path]::GetExtension($candidate).ToLowerInvariant() -ne '.zip') { throw 'The selected source bundle must end in .zip.' }
+          "APEX_SOURCE_ZIP=$candidate" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Extract ZIP safely
+        shell: pwsh
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP 'ApexGarage-Uploaded-Source'
+          if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+          python tools/safe_extract_zip.py --archive "$env:APEX_SOURCE_ZIP" --destination "$destination"
+          if ($LASTEXITCODE -ne 0) { throw 'Safe ZIP extraction failed.' }
+          "APEX_SOURCE_ROOT=$destination" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify source hashes and required files
+        shell: pwsh
+        run: |
+          python tools/verify_source_manifest.py "$env:APEX_SOURCE_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'Source manifest verification failed.' }
+          foreach ($required in @('requirements.txt', 'src/apexgarage/__main__.py', 'tools/launcher.py', 'data/vehicle_catalog.json', 'assets/apexgarage.ico')) {
+            if (!(Test-Path (Join-Path $env:APEX_SOURCE_ROOT $required))) { throw "Extracted source is incomplete: $required" }
+          }
+
+      - name: Install dependencies from extracted ZIP
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r "$env:APEX_SOURCE_ROOT/requirements.txt"
+
+      - name: Run tests from extracted ZIP
+        shell: pwsh
+        run: |
+          Set-Location $env:APEX_SOURCE_ROOT
+          $env:PYTHONPATH = "$env:APEX_SOURCE_ROOT/src"
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Build stopped.' }
+
+      - name: Build standalone Windows x64 executable
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$env:APEX_SOURCE_ROOT/src"
+          $dist = Join-Path $env:RUNNER_TEMP 'ApexGarage-zip-dist'
+          $work = Join-Path $env:RUNNER_TEMP 'ApexGarage-zip-work'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ApexGarage `
+            --paths "$env:APEX_SOURCE_ROOT/src" `
+            --add-data "$env:APEX_SOURCE_ROOT/data;data" `
+            --add-data "$env:APEX_SOURCE_ROOT/assets;assets" `
+            --icon "$env:APEX_SOURCE_ROOT/assets/apexgarage.ico" `
+            --collect-all PySide6 --collect-all shiboken6 --collect-all keyring `
+            --hidden-import keyring.backends.Windows `
+            --distpath "$dist" --workpath "$work" `
+            "$env:APEX_SOURCE_ROOT/tools/launcher.py"
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
+          if (!(Test-Path (Join-Path $dist 'ApexGarage.exe'))) { throw 'ApexGarage.exe was not created.' }
+          "APEX_DIST=$dist" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Assemble portable ZIP and checksums
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path "$env:APEX_SOURCE_ROOT/src/apexgarage/__init__.py" -Pattern '^__version__ = "([^\"]+)"$'
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $release = Join-Path $env:RUNNER_TEMP 'ApexGarage-ZIP-Build'
+          $portable = Join-Path $release "ApexGarage-Portable-v$version"
+          New-Item -ItemType Directory -Path $portable -Force | Out-Null
+          Copy-Item (Join-Path $env:APEX_DIST 'ApexGarage.exe') $portable
+          Copy-Item (Join-Path $env:APEX_SOURCE_ROOT 'README.md'), (Join-Path $env:APEX_SOURCE_ROOT 'LICENSE'), (Join-Path $env:APEX_SOURCE_ROOT 'NOTICE'), (Join-Path $env:APEX_SOURCE_ROOT 'CREDITS.md'), (Join-Path $env:APEX_SOURCE_ROOT 'SOURCES.md') $portable
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath (Join-Path $release "ApexGarage-Portable-v$version.zip") -Force
+          Copy-Item (Join-Path $env:APEX_DIST 'ApexGarage.exe') $release
+          Get-ChildItem $release -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Add-Content (Join-Path $release 'SHA256SUMS.txt')
+          }
+          "APEX_RELEASE_DIR=$release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApexGarage-Windows-from-ZIP-${{ github.run_number }}
+          path: ${{ runner.temp }}/ApexGarage-ZIP-Build/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
